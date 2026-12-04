@@ -9,6 +9,12 @@
 //  1 MB add faulted in about 4 MB per call. On 32-bit glibc the threshold can't be raised past
 //  512 KB, so allocator tuning can't fix it there. Keeping a few large blocks for reuse can.
 //
+//  When a freed block would push the cache past its limit, smaller cached blocks are freed to
+//  make room for it: a larger block can serve any request a smaller one can, and re-allocating a
+//  small block faults in fewer pages than re-allocating a large one. Otherwise one stray block
+//  could keep the largest buffer of a steady workload out of the cache, and that buffer would be
+//  mapped and zero-filled again on every write.
+//
 //  The cache is installed as hiredis's allocator (hiredisSetAllocators). It keeps no header in
 //  front of blocks, so pointers hiredis allocated before installation are still freed correctly:
 //  small requests go straight to malloc, and only blocks the cache itself handed out are tracked.
@@ -75,6 +81,7 @@ public:
       std::free(block);
       return nullptr;
     }
+    if (block) ++_fresh_blocks;
     return block;
   }
 
@@ -125,7 +132,7 @@ public:
       {
         const size_t capacity = it->second;
         _live.erase(it);
-        if (_cached_bytes + capacity <= _max_cached && cache(ptr, capacity)) return;
+        if (makeRoom(capacity) && cache(ptr, capacity)) return;
       }
     }
     std::free(ptr);
@@ -143,6 +150,8 @@ public:
   size_t cachedBytes() const { std::lock_guard<std::mutex> lk(_mtx); return _cached_bytes; }
   size_t cachedBlocks() const { std::lock_guard<std::mutex> lk(_mtx); return _cached.size(); }
   size_t liveBlocks() const { std::lock_guard<std::mutex> lk(_mtx); return _live.size(); }
+  //  large blocks obtained from malloc because no cached block fit
+  size_t freshBlocks() const { std::lock_guard<std::mutex> lk(_mtx); return _fresh_blocks; }
 
   //  capacity handed out for a request: the next power of two, at least MIN_LARGE (0 on overflow)
   static size_t capacityFor(size_t size)
@@ -165,6 +174,26 @@ private:
     catch (...) { return false; }
   }
 
+  //  Frees cached blocks smaller than capacity, smallest first, until a block of capacity fits
+  //  under the limit. Returns false, freeing nothing, if it can't fit even then. Called with
+  //  _mtx held.
+  bool makeRoom(size_t capacity) noexcept
+  {
+    if (capacity > _max_cached) return false;
+    if (_cached_bytes + capacity <= _max_cached) return true;
+    size_t smaller = 0;
+    for (auto it = _cached.begin(); it != _cached.end() && it->first < capacity; ++it) smaller += it->first;
+    if (_cached_bytes - smaller + capacity > _max_cached) return false;
+    while (_cached_bytes + capacity > _max_cached)
+    {
+      auto it = _cached.begin();                        //  smallest; smaller than capacity
+      _cached_bytes -= it->first;
+      std::free(it->second);
+      _cached.erase(it);
+    }
+    return true;
+  }
+
   bool cache(void* block, size_t capacity) noexcept
   {
     try { _cached.emplace(capacity, block); }
@@ -180,6 +209,7 @@ private:
   std::unordered_map<void*, size_t> _live;              //  blocks handed out -> capacity
   std::multimap<size_t, void*> _cached;                 //  free blocks by capacity
   size_t _cached_bytes = 0;
+  size_t _fresh_blocks = 0;
   const size_t _max_cached;
 };
 
@@ -199,19 +229,27 @@ inline LargeBufferCache& hiredisBufferCache() noexcept
   return *hiredisBufferCacheSlot().load(std::memory_order_acquire);
 }
 
-//  Make hiredis allocate through hiredisBufferCache(). Safe to call more than once, and from
-//  several threads. The cache is created before hiredis's allocators are replaced, so none of
-//  the callbacks can fail on its creation. If it can't be created, hiredis keeps its current
-//  allocator, this returns false, and a later call tries again.
+//  Make hiredis allocate through hiredisBufferCache(). Returns whether it does. Safe to call more
+//  than once, and from several threads.
+//
+//  The decision is made once per process, by the first call. The cache is created before
+//  hiredis's allocators are replaced, so none of the callbacks can fail on its creation. If it
+//  can't be created, hiredis keeps its current allocator for the life of the process: by then a
+//  connection may already be using that allocator, and hiredis reads its callback table without
+//  any lock, so replacing it later would be a race.
 inline bool installHiredisBufferCache() noexcept
 {
   static std::mutex mtx;
+  static int decision = 0;                              //  0 undecided, 1 installed, -1 not
   std::lock_guard<std::mutex> lk(mtx);
-  auto& slot = hiredisBufferCacheSlot();
-  if (slot.load(std::memory_order_acquire)) return true;
+  if (decision) return decision > 0;
   LargeBufferCache* cache = new (std::nothrow) LargeBufferCache();
-  if ( ! cache) return false;
-  slot.store(cache, std::memory_order_release);
+  if ( ! cache)
+  {
+    decision = -1;
+    return false;
+  }
+  hiredisBufferCacheSlot().store(cache, std::memory_order_release);
   hiredisAllocFuncs funcs{};
   funcs.mallocFn = [](size_t size) { return hiredisBufferCache().allocate(size); };
   funcs.callocFn = [](size_t count, size_t size) { return hiredisBufferCache().allocateZeroed(count, size); };
@@ -219,6 +257,7 @@ inline bool installHiredisBufferCache() noexcept
   funcs.strdupFn = [](const char* str) { return hiredisBufferCache().duplicate(str); };
   funcs.freeFn = [](void* ptr) { hiredisBufferCache().release(ptr); };
   hiredisSetAllocators(&funcs);
+  decision = 1;
   return true;
 }
 

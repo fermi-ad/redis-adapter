@@ -4,6 +4,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -48,34 +49,57 @@ static_assert(noexcept(std::declval<LargeBufferCache&>().reallocate(nullptr, 0))
 static_assert(noexcept(std::declval<LargeBufferCache&>().release(nullptr)), "release must be noexcept");
 static_assert(noexcept(std::declval<LargeBufferCache&>().duplicate("")), "duplicate must be noexcept");
 
-//  Defined first so it runs before anything in this binary installs the cache; ctest also runs
-//  each test in its own process.
-TEST(HiredisBufferCacheInstall, FailedCacheCreationKeepsHiredisAllocator) {
-  if (redis_adapter_detail::hiredisBufferCacheSlot().load()) GTEST_SKIP() << "cache already installed";
+//  Runs in a forked child, because a failed install is final for the process and would leave
+//  the rest of this binary without the cache.
+[[noreturn]] static void failedInstallChild()
+{
+  const auto fail = [](const char* what) { std::fprintf(stderr, "%s\n", what); std::_Exit(1); };
   const hiredisAllocFuncs before = hiredisAllocFns;
+  const auto unchanged = [&] {
+    return hiredisAllocFns.mallocFn == before.mallocFn && hiredisAllocFns.callocFn == before.callocFn &&
+        hiredisAllocFns.reallocFn == before.reallocFn && hiredisAllocFns.strdupFn == before.strdupFn &&
+        hiredisAllocFns.freeFn == before.freeFn;
+  };
   failNewAfter(0);                                                // creating the cache fails
-  EXPECT_FALSE(redis_adapter_detail::installHiredisBufferCache());
+  const bool installed = redis_adapter_detail::installHiredisBufferCache();
   failNewAfter(-1);
-  EXPECT_EQ(redis_adapter_detail::hiredisBufferCacheSlot().load(), nullptr);
-  EXPECT_EQ(hiredisAllocFns.mallocFn, before.mallocFn);
-  EXPECT_EQ(hiredisAllocFns.callocFn, before.callocFn);
-  EXPECT_EQ(hiredisAllocFns.reallocFn, before.reallocFn);
-  EXPECT_EQ(hiredisAllocFns.strdupFn, before.strdupFn);
-  EXPECT_EQ(hiredisAllocFns.freeFn, before.freeFn);
-  void* small = hi_malloc(64);                                    // hiredis still allocates
-  ASSERT_NE(small, nullptr);
-  hi_free(small);
+  if (installed) fail("install reported success although the cache could not be created");
+  if (redis_adapter_detail::hiredisBufferCacheSlot().load()) fail("cache pointer set after failure");
+  if ( ! unchanged()) fail("hiredis allocator changed by the failed install");
+  // Memory is available again, but the decision stands: later calls leave hiredis alone.
+  for (int i = 0; i != 3; ++i)
+  {
+    if (redis_adapter_detail::installHiredisBufferCache()) fail("a later install succeeded");
+    if ( ! unchanged()) fail("hiredis allocator changed by a later install");
+  }
+  void* block = hi_malloc(300 * 1024);                            // hiredis still allocates
+  if ( ! block) fail("hiredis could not allocate after the failed install");
+  hi_free(block);
+  std::_Exit(0);
+}
 
-  // A later call creates the cache and installs it.
+//  Defined first so it runs before anything in this binary installs the cache.
+TEST(HiredisBufferCacheInstall, FailedCacheCreationKeepsHiredisAllocatorForGood) {
+  if (redis_adapter_detail::hiredisBufferCacheSlot().load()) GTEST_SKIP() << "cache already installed";
+  EXPECT_EXIT(failedInstallChild(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(HiredisBufferCacheInstall, InstallIsIdempotent) {
   ASSERT_TRUE(redis_adapter_detail::installHiredisBufferCache());
-  EXPECT_NE(hiredisAllocFns.mallocFn, before.mallocFn);
-  auto& cache = redis_adapter_detail::hiredisBufferCache();
-  small = hi_malloc(64);                                          // through the cache (small: plain malloc)
-  ASSERT_NE(small, nullptr);
-  hi_free(small);
-  EXPECT_EQ(cache.cachedBlocks(), 0u);                            // leaves the shared cache empty
-  EXPECT_TRUE(redis_adapter_detail::installHiredisBufferCache()); // idempotent
-  EXPECT_EQ(&redis_adapter_detail::hiredisBufferCache(), &cache);
+  auto* cache = &redis_adapter_detail::hiredisBufferCache();
+  const hiredisAllocFuncs installed = hiredisAllocFns;
+  EXPECT_TRUE(redis_adapter_detail::installHiredisBufferCache());
+  EXPECT_EQ(&redis_adapter_detail::hiredisBufferCache(), cache);
+  EXPECT_EQ(hiredisAllocFns.mallocFn, installed.mallocFn);
+  EXPECT_EQ(hiredisAllocFns.callocFn, installed.callocFn);
+  EXPECT_EQ(hiredisAllocFns.reallocFn, installed.reallocFn);
+  EXPECT_EQ(hiredisAllocFns.strdupFn, installed.strdupFn);
+  EXPECT_EQ(hiredisAllocFns.freeFn, installed.freeFn);
+  void* large = hi_malloc(300 * 1024);                            // routed through the cache
+  ASSERT_NE(large, nullptr);
+  EXPECT_EQ(cache->liveBlocks(), 1u);
+  hi_free(large);
+  EXPECT_EQ(cache->liveBlocks(), 0u);
 }
 
 TEST(LargeBufferCacheOom, NewBlockFailsCleanlyWhenTrackingFails) {
@@ -218,6 +242,47 @@ TEST(LargeBufferCache, CacheSizeIsBounded) {
   EXPECT_EQ(cache.cachedBlocks(), 2u);
 }
 
+TEST(LargeBufferCache, LargerFreedBlockEvictsSmallerCachedOnes) {
+  LargeBufferCache cache(256 * 1024);
+  void* a = cache.allocate(64 * 1024);
+  void* b = cache.allocate(64 * 1024);
+  void* c = cache.allocate(128 * 1024);
+  void* big = cache.allocate(128 * 1024);
+  cache.release(a);
+  cache.release(b);
+  cache.release(c);
+  EXPECT_EQ(cache.cachedBytes(), 256u * 1024);                    // full
+  cache.release(big);                                             // both 64 KiB blocks make room
+  EXPECT_EQ(cache.cachedBlocks(), 2u);
+  EXPECT_EQ(cache.cachedBytes(), 256u * 1024);
+  void* first = cache.allocate(100 * 1024);                       // the two 128 KiB blocks are what's left
+  void* second = cache.allocate(100 * 1024);
+  EXPECT_TRUE((first == c && second == big) || (first == big && second == c));
+  EXPECT_EQ(cache.cachedBlocks(), 0u);
+  cache.release(first);
+  cache.release(second);
+}
+
+TEST(LargeBufferCache, FreedBlockDoesNotEvictEqualOrLargerOnes) {
+  LargeBufferCache cache(256 * 1024);
+  void* a = cache.allocate(128 * 1024);
+  void* b = cache.allocate(128 * 1024);
+  void* c = cache.allocate(128 * 1024);
+  void* d = cache.allocate(200 * 1024);                           // capacity 256 KiB: the whole limit
+  cache.release(a);
+  cache.release(b);
+  cache.release(c);                                               // no smaller blocks to evict: freed
+  EXPECT_EQ(cache.cachedBlocks(), 2u);
+  EXPECT_EQ(cache.cachedBytes(), 256u * 1024);
+  cache.release(d);                                               // evicts both 128 KiB blocks
+  EXPECT_EQ(cache.cachedBlocks(), 1u);
+  EXPECT_EQ(cache.cachedBytes(), 256u * 1024);
+  void* tooBig = cache.allocate(300 * 1024);                      // capacity 512 KiB: over the limit
+  cache.release(tooBig);                                          // freed; the cache is untouched
+  EXPECT_EQ(cache.cachedBlocks(), 1u);
+  EXPECT_EQ(cache.cachedBytes(), 256u * 1024);
+}
+
 TEST(LargeBufferCache, CallocAndStrdup) {
   LargeBufferCache cache;
   auto* zeroed = static_cast<unsigned char*>(cache.allocateZeroed(1024, 100));
@@ -272,5 +337,30 @@ TEST(LargeBufferCache, LargeAddsDoNotFaultInFreshPages) {
   const long pipelined = (minorFaults() - before) / adds;
   EXPECT_LT(pipelined, maxFaultsPerAdd) << "pipelined adds fault in " << pipelined << " pages each";
   adapter.del("direct");
+  adapter.del("pipelined");
+}
+
+//  A batch of four 1 MiB pipelined adds keeps about 16 MiB of blocks in use, the cache's whole
+//  limit. One stray cached block used to keep the largest of them (hiredis's output buffer) out
+//  of the cache, so it was allocated again, and faulted in again, on every batch.
+TEST(LargeBufferCache, StrayCachedBlockDoesNotEvictTheWorkingSet) {
+  RA adapter(testBase(), testOptions());
+  ASSERT_TRUE(adapter.connected());
+  auto& cache = redis_adapter_detail::hiredisBufferCache();
+  hi_free(hi_malloc(300 * 1024));                                 // leaves a 512 KiB block cached
+  const std::vector<uint8_t> payload(1 << 20, 0x5a);
+  auto pipeline = adapter.pipeline();
+  const auto batch = [&] {
+    for (int i = 0; i != 4; ++i) pipeline.addSingleListView("pipelined", payload, {.trim=8});
+    for (const auto& result : pipeline.exec()) ASSERT_TRUE(result.at(0).ok());
+  };
+  for (int i = 0; i != 5; ++i) batch();
+  const size_t fresh = cache.freshBlocks();
+  const long faults = minorFaults();
+  constexpr int batches = 50;
+  for (int i = 0; i != batches; ++i) batch();
+  EXPECT_EQ(cache.freshBlocks() - fresh, 0u) << "steady-state batches allocated new large blocks";
+  const long perAdd = (minorFaults() - faults) / (batches * 4);
+  EXPECT_LT(perAdd, 32) << "pipelined adds fault in " << perAdd << " pages each";
   adapter.del("pipelined");
 }

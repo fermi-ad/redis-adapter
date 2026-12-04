@@ -82,7 +82,7 @@ public:
     : _reader_pool_size(std::max<uint16_t>(1, readerPoolSize))
   {
     //  Before connecting, so hiredis reuses its large write buffers (see RedisLargeBufferCache.hpp).
-    //  If the cache can't be created, hiredis keeps its default allocator and everything still works.
+    //  If the cache can't be created, hiredis keeps its default allocator for the life of the process.
     redis_adapter_detail::installHiredisBufferCache();
     if ( ! connect(opts)) syslog(LOG_ERR, "RedisConnection failed to connect in constructor");
   }
