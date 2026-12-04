@@ -14,6 +14,14 @@ versions are independent of the RedisAdapter wire-protocol version.
 - hiredis allocates through a large-buffer cache, so its per-write command and
   output buffers are reused instead of being mapped and zero-filled on every
   large add. A regression test checks page faults per 1 MiB add.
+  The cache's allocator callbacks are `noexcept`: if its own bookkeeping can't
+  allocate, hiredis gets `NULL` (OOM) and no block is leaked or lost (#154).
+  The cache is created before hiredis's allocators are replaced; if it can't be,
+  hiredis keeps its existing allocator for the life of the process.
+  When the cache is full, the blocks freed longest ago are evicted first; a
+  cached block serves requests at most one size smaller; blocks over half the
+  limit aren't cached. A one-off block can no longer keep part of a steady
+  workload out of the cache.
 - Read-side status, observed/delivered cursors and captured-epoch callbacks.
 - Opt-in per-subscription continuity inspection with a bounded, persistent scheduler.
 - `RA_REJECTED` and structured stream write/trim results with error text and a
