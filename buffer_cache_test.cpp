@@ -6,10 +6,124 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <new>
+#include <string>
+#include <utility>
 #include <vector>
 
 using redis_adapter_detail::LargeBufferCache;
 using RA = RedisAdapter;
+
+//  Failure injection for the cache's own bookkeeping (std containers allocate through
+//  operator new). failNewAfter(n) lets n more allocations on this thread succeed, then makes
+//  the next one throw std::bad_alloc, once. Replaces the global operator new for this binary.
+static thread_local int newsUntilFailure = -1;
+
+static void failNewAfter(int n) { newsUntilFailure = n; }
+
+void* operator new(size_t size)
+{
+  if (newsUntilFailure == 0) { newsUntilFailure = -1; throw std::bad_alloc(); }
+  if (newsUntilFailure > 0) --newsUntilFailure;
+  if (void* p = std::malloc(size ? size : 1)) return p;
+  throw std::bad_alloc();
+}
+void* operator new[](size_t size) { return ::operator new(size); }
+void* operator new(size_t size, const std::nothrow_t&) noexcept
+{
+  try { return ::operator new(size); } catch (...) { return nullptr; }
+}
+void* operator new[](size_t size, const std::nothrow_t&) noexcept { return ::operator new(size, std::nothrow); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+void operator delete[](void* p, size_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+
+//  hiredis calls these from C, so no exception may escape them.
+static_assert(noexcept(std::declval<LargeBufferCache&>().allocate(0)), "allocate must be noexcept");
+static_assert(noexcept(std::declval<LargeBufferCache&>().allocateZeroed(0, 0)), "allocateZeroed must be noexcept");
+static_assert(noexcept(std::declval<LargeBufferCache&>().reallocate(nullptr, 0)), "reallocate must be noexcept");
+static_assert(noexcept(std::declval<LargeBufferCache&>().release(nullptr)), "release must be noexcept");
+static_assert(noexcept(std::declval<LargeBufferCache&>().duplicate("")), "duplicate must be noexcept");
+
+TEST(LargeBufferCacheOom, NewBlockFailsCleanlyWhenTrackingFails) {
+  LargeBufferCache cache;
+  failNewAfter(0);
+  EXPECT_EQ(cache.allocate(300 * 1024), nullptr);                 // block freed, not leaked
+  EXPECT_EQ(cache.liveBlocks(), 0u);
+  EXPECT_EQ(cache.cachedBlocks(), 0u);
+  failNewAfter(0);
+  EXPECT_EQ(cache.allocateZeroed(1024, 300), nullptr);
+  const std::string large(100 * 1024, 'x');
+  failNewAfter(0);
+  EXPECT_EQ(cache.duplicate(large.c_str()), nullptr);
+  EXPECT_EQ(cache.liveBlocks(), 0u);
+  void* block = cache.allocate(300 * 1024);                       // recovers once memory is back
+  ASSERT_NE(block, nullptr);
+  EXPECT_EQ(cache.liveBlocks(), 1u);
+  cache.release(block);
+}
+
+TEST(LargeBufferCacheOom, CacheHitFailsWithoutLosingTheCachedBlock) {
+  LargeBufferCache cache;
+  void* first = cache.allocate(300 * 1024);
+  ASSERT_NE(first, nullptr);
+  cache.release(first);
+  const size_t cachedBytes = cache.cachedBytes();
+  failNewAfter(0);
+  EXPECT_EQ(cache.allocate(200 * 1024), nullptr);
+  EXPECT_EQ(cache.liveBlocks(), 0u);
+  EXPECT_EQ(cache.cachedBlocks(), 1u);
+  EXPECT_EQ(cache.cachedBytes(), cachedBytes);
+  EXPECT_EQ(cache.allocate(200 * 1024), first);                   // still reusable afterwards
+  EXPECT_EQ(cache.cachedBytes(), 0u);
+  cache.release(first);
+}
+
+TEST(LargeBufferCacheOom, ReleaseFreesTheBlockWhenCachingFails) {
+  LargeBufferCache cache;
+  void* block = cache.allocate(300 * 1024);
+  ASSERT_NE(block, nullptr);
+  failNewAfter(0);
+  cache.release(block);                                           // freed: LSan reports a leak otherwise
+  EXPECT_EQ(cache.liveBlocks(), 0u);
+  EXPECT_EQ(cache.cachedBlocks(), 0u);
+  EXPECT_EQ(cache.cachedBytes(), 0u);
+}
+
+TEST(LargeBufferCacheOom, FailedGrowLeavesTheOriginalBlockTracked) {
+  LargeBufferCache cache;
+  auto* block = static_cast<char*>(cache.allocate(70 * 1024));    // capacity 128 KiB
+  ASSERT_NE(block, nullptr);
+  std::memset(block, 'x', 70 * 1024);
+  failNewAfter(0);
+  EXPECT_EQ(cache.reallocate(block, 600 * 1024), nullptr);        // realloc semantics: block unchanged
+  EXPECT_EQ(cache.liveBlocks(), 1u);
+  for (size_t i = 0; i != 70 * 1024; ++i) ASSERT_EQ(block[i], 'x');
+  // The grow succeeds but caching the old block fails: the old block is freed instead.
+  failNewAfter(1);
+  auto* grown = static_cast<char*>(cache.reallocate(block, 600 * 1024));
+  ASSERT_NE(grown, nullptr);
+  for (size_t i = 0; i != 70 * 1024; ++i) ASSERT_EQ(grown[i], 'x');
+  EXPECT_EQ(cache.liveBlocks(), 1u);
+  EXPECT_EQ(cache.cachedBlocks(), 0u);
+  cache.release(grown);
+  EXPECT_EQ(cache.cachedBlocks(), 1u);
+}
+
+TEST(LargeBufferCacheOom, ForeignPointerGrowFailsWithoutFreeingIt) {
+  LargeBufferCache cache;
+  auto* small = static_cast<char*>(std::malloc(1000));
+  ASSERT_NE(small, nullptr);
+  std::memset(small, 'a', 1000);
+  failNewAfter(0);
+  EXPECT_EQ(cache.reallocate(small, 100 * 1024), nullptr);
+  EXPECT_EQ(cache.liveBlocks(), 0u);
+  for (size_t i = 0; i != 1000; ++i) ASSERT_EQ(small[i], 'a');    // still valid and owned by the caller
+  std::free(small);
+}
 
 TEST(LargeBufferCache, SmallRequestsBypassTheCache) {
   LargeBufferCache cache;

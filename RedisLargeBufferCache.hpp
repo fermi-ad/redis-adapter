@@ -14,6 +14,10 @@
 //  small requests go straight to malloc, and only blocks the cache itself handed out are tracked.
 //  Don't combine it with other custom hiredis allocators.
 //
+//  Every entry point is noexcept, because hiredis calls them from C. If the cache's own
+//  bookkeeping can't allocate, allocation requests return nullptr (hiredis treats that as OOM)
+//  and the cache stays consistent; a block that can't be cached on release is freed instead.
+//
 
 #pragma once
 
@@ -48,7 +52,7 @@ public:
   LargeBufferCache(const LargeBufferCache&) = delete;
   LargeBufferCache& operator=(const LargeBufferCache&) = delete;
 
-  void* allocate(size_t size)
+  void* allocate(size_t size) noexcept
   {
     if (size < MIN_LARGE) return std::malloc(size);
     std::lock_guard<std::mutex> lk(_mtx);
@@ -56,19 +60,23 @@ public:
     if (it != _cached.end())
     {
       void* block = it->second;
+      if ( ! track(block, it->first)) return nullptr;   //  the block stays cached
       _cached_bytes -= it->first;
-      _live.emplace(block, it->first);
       _cached.erase(it);
       return block;
     }
     const size_t capacity = capacityFor(size);
     if (capacity == 0) return nullptr;
     void* block = std::malloc(capacity);
-    if (block) _live.emplace(block, capacity);
+    if (block && ! track(block, capacity))
+    {
+      std::free(block);
+      return nullptr;
+    }
     return block;
   }
 
-  void* allocateZeroed(size_t count, size_t size)
+  void* allocateZeroed(size_t count, size_t size) noexcept
   {
     if (size && count > std::numeric_limits<size_t>::max() / size) return nullptr;
     void* block = allocate(count * size);
@@ -76,7 +84,7 @@ public:
     return block;
   }
 
-  void* reallocate(void* ptr, size_t size)
+  void* reallocate(void* ptr, size_t size) noexcept
   {
     if ( ! ptr) return allocate(size);
     size_t capacity = 0;
@@ -104,7 +112,7 @@ public:
     return block;
   }
 
-  void release(void* ptr)
+  void release(void* ptr) noexcept
   {
     if ( ! ptr) return;
     if (mayBeTracked(ptr))
@@ -115,18 +123,13 @@ public:
       {
         const size_t capacity = it->second;
         _live.erase(it);
-        if (_cached_bytes + capacity <= _max_cached)
-        {
-          _cached.emplace(capacity, ptr);
-          _cached_bytes += capacity;
-          return;
-        }
+        if (_cached_bytes + capacity <= _max_cached && cache(ptr, capacity)) return;
       }
     }
     std::free(ptr);
   }
 
-  char* duplicate(const char* str)
+  char* duplicate(const char* str) noexcept
   {
     const size_t size = std::strlen(str) + 1;
     char* copy = static_cast<char*>(allocate(size));
@@ -152,6 +155,22 @@ public:
   }
 
 private:
+  //  Bookkeeping that can fail with bad_alloc. Both are called with _mtx held and report failure
+  //  instead of throwing; on failure the container is unchanged.
+  bool track(void* block, size_t capacity) noexcept
+  {
+    try { _live.emplace(block, capacity); return true; }
+    catch (...) { return false; }
+  }
+
+  bool cache(void* block, size_t capacity) noexcept
+  {
+    try { _cached.emplace(capacity, block); }
+    catch (...) { return false; }
+    _cached_bytes += capacity;
+    return true;
+  }
+
   //  Every tracked block has a usable size of at least MIN_LARGE, so small frees skip the lock.
   static bool mayBeTracked(void* ptr) { return malloc_usable_size(ptr) >= MIN_LARGE; }
 
