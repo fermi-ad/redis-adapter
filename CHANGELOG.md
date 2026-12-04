@@ -16,6 +16,8 @@ versions are independent of the RedisAdapter wire-protocol version.
   large add. A regression test checks page faults per 1 MiB add.
   The cache's allocator callbacks are `noexcept`: if its own bookkeeping can't
   allocate, hiredis gets `NULL` (OOM) and no block is leaked or lost (#154).
+  The cache is created before hiredis's allocators are replaced; if it can't be,
+  hiredis keeps its existing allocator.
 - Read-side status, observed/delivered cursors and captured-epoch callbacks.
 - Opt-in per-subscription continuity inspection with a bounded, persistent scheduler.
 - `RA_REJECTED` and structured stream write/trim results with error text and a

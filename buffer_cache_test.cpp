@@ -48,6 +48,36 @@ static_assert(noexcept(std::declval<LargeBufferCache&>().reallocate(nullptr, 0))
 static_assert(noexcept(std::declval<LargeBufferCache&>().release(nullptr)), "release must be noexcept");
 static_assert(noexcept(std::declval<LargeBufferCache&>().duplicate("")), "duplicate must be noexcept");
 
+//  Defined first so it runs before anything in this binary installs the cache; ctest also runs
+//  each test in its own process.
+TEST(HiredisBufferCacheInstall, FailedCacheCreationKeepsHiredisAllocator) {
+  if (redis_adapter_detail::hiredisBufferCacheSlot().load()) GTEST_SKIP() << "cache already installed";
+  const hiredisAllocFuncs before = hiredisAllocFns;
+  failNewAfter(0);                                                // creating the cache fails
+  EXPECT_FALSE(redis_adapter_detail::installHiredisBufferCache());
+  failNewAfter(-1);
+  EXPECT_EQ(redis_adapter_detail::hiredisBufferCacheSlot().load(), nullptr);
+  EXPECT_EQ(hiredisAllocFns.mallocFn, before.mallocFn);
+  EXPECT_EQ(hiredisAllocFns.callocFn, before.callocFn);
+  EXPECT_EQ(hiredisAllocFns.reallocFn, before.reallocFn);
+  EXPECT_EQ(hiredisAllocFns.strdupFn, before.strdupFn);
+  EXPECT_EQ(hiredisAllocFns.freeFn, before.freeFn);
+  void* small = hi_malloc(64);                                    // hiredis still allocates
+  ASSERT_NE(small, nullptr);
+  hi_free(small);
+
+  // A later call creates the cache and installs it.
+  ASSERT_TRUE(redis_adapter_detail::installHiredisBufferCache());
+  EXPECT_NE(hiredisAllocFns.mallocFn, before.mallocFn);
+  auto& cache = redis_adapter_detail::hiredisBufferCache();
+  small = hi_malloc(64);                                          // through the cache (small: plain malloc)
+  ASSERT_NE(small, nullptr);
+  hi_free(small);
+  EXPECT_EQ(cache.cachedBlocks(), 0u);                            // leaves the shared cache empty
+  EXPECT_TRUE(redis_adapter_detail::installHiredisBufferCache()); // idempotent
+  EXPECT_EQ(&redis_adapter_detail::hiredisBufferCache(), &cache);
+}
+
 TEST(LargeBufferCacheOom, NewBlockFailsCleanlyWhenTrackingFails) {
   LargeBufferCache cache;
   failNewAfter(0);

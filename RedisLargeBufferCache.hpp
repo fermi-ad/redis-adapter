@@ -24,6 +24,7 @@
 #include <hiredis/alloc.h>
 #include <malloc.h>
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -31,6 +32,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
 namespace redis_adapter_detail {
@@ -181,28 +183,43 @@ private:
   const size_t _max_cached;
 };
 
-//  The process-wide cache hiredis uses. Never destroyed, so hiredis can still free through it
-//  while other static objects are being torn down at exit.
-inline LargeBufferCache& hiredisBufferCache()
+//  The process-wide cache hiredis uses, or nullptr until installHiredisBufferCache() has created
+//  it. Never destroyed, so hiredis can still free through it while other static objects are being
+//  torn down at exit.
+inline std::atomic<LargeBufferCache*>& hiredisBufferCacheSlot() noexcept
 {
-  static LargeBufferCache* cache = new LargeBufferCache();
-  return *cache;
+  static std::atomic<LargeBufferCache*> cache{nullptr};
+  return cache;
 }
 
-//  Make hiredis allocate through hiredisBufferCache(). Safe to call more than once.
-inline void installHiredisBufferCache()
+//  The installed cache. Only valid after installHiredisBufferCache() has returned true; hiredis's
+//  callbacks can rely on it because they are registered only after the cache exists.
+inline LargeBufferCache& hiredisBufferCache() noexcept
 {
-  static std::once_flag once;
-  std::call_once(once, []
-  {
-    hiredisAllocFuncs funcs{};
-    funcs.mallocFn = [](size_t size) { return hiredisBufferCache().allocate(size); };
-    funcs.callocFn = [](size_t count, size_t size) { return hiredisBufferCache().allocateZeroed(count, size); };
-    funcs.reallocFn = [](void* ptr, size_t size) { return hiredisBufferCache().reallocate(ptr, size); };
-    funcs.strdupFn = [](const char* str) { return hiredisBufferCache().duplicate(str); };
-    funcs.freeFn = [](void* ptr) { hiredisBufferCache().release(ptr); };
-    hiredisSetAllocators(&funcs);
-  });
+  return *hiredisBufferCacheSlot().load(std::memory_order_acquire);
+}
+
+//  Make hiredis allocate through hiredisBufferCache(). Safe to call more than once, and from
+//  several threads. The cache is created before hiredis's allocators are replaced, so none of
+//  the callbacks can fail on its creation. If it can't be created, hiredis keeps its current
+//  allocator, this returns false, and a later call tries again.
+inline bool installHiredisBufferCache() noexcept
+{
+  static std::mutex mtx;
+  std::lock_guard<std::mutex> lk(mtx);
+  auto& slot = hiredisBufferCacheSlot();
+  if (slot.load(std::memory_order_acquire)) return true;
+  LargeBufferCache* cache = new (std::nothrow) LargeBufferCache();
+  if ( ! cache) return false;
+  slot.store(cache, std::memory_order_release);
+  hiredisAllocFuncs funcs{};
+  funcs.mallocFn = [](size_t size) { return hiredisBufferCache().allocate(size); };
+  funcs.callocFn = [](size_t count, size_t size) { return hiredisBufferCache().allocateZeroed(count, size); };
+  funcs.reallocFn = [](void* ptr, size_t size) { return hiredisBufferCache().reallocate(ptr, size); };
+  funcs.strdupFn = [](const char* str) { return hiredisBufferCache().duplicate(str); };
+  funcs.freeFn = [](void* ptr) { hiredisBufferCache().release(ptr); };
+  hiredisSetAllocators(&funcs);
+  return true;
 }
 
 } // namespace redis_adapter_detail
