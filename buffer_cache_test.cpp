@@ -127,13 +127,14 @@ TEST(LargeBufferCacheOom, CacheHitFailsWithoutLosingTheCachedBlock) {
   cache.release(first);
   const size_t cachedBytes = cache.cachedBytes();
   failNewAfter(0);
-  EXPECT_EQ(cache.allocate(200 * 1024), nullptr);
+  EXPECT_EQ(cache.allocate(400 * 1024), nullptr);                 // same size class: a cache hit
   EXPECT_EQ(cache.liveBlocks(), 0u);
   EXPECT_EQ(cache.cachedBlocks(), 1u);
   EXPECT_EQ(cache.cachedBytes(), cachedBytes);
-  EXPECT_EQ(cache.allocate(200 * 1024), first);                   // still reusable afterwards
+  void* again = cache.allocate(400 * 1024);                       // still reusable afterwards
+  EXPECT_EQ(again, first);
   EXPECT_EQ(cache.cachedBytes(), 0u);
-  cache.release(first);
+  cache.release(again);
 }
 
 TEST(LargeBufferCacheOom, ReleaseFreesTheBlockWhenCachingFails) {
@@ -196,11 +197,20 @@ TEST(LargeBufferCache, FreedBlocksAreReused) {
   cache.release(first);
   EXPECT_EQ(cache.cachedBlocks(), 1u);
   EXPECT_EQ(cache.cachedBytes(), LargeBufferCache::capacityFor(300 * 1024));
-  // Any request that fits gets the cached block back instead of a new one.
-  void* second = cache.allocate(200 * 1024);
+  // A request of the same size class (512 KiB) gets the cached block back instead of a new one.
+  void* second = cache.allocate(400 * 1024);
   EXPECT_EQ(second, first);
   EXPECT_EQ(cache.cachedBlocks(), 0u);
   cache.release(second);
+  // So does a request one size smaller (256 KiB).
+  void* oneSmaller = cache.allocate(200 * 1024);
+  EXPECT_EQ(oneSmaller, first);
+  cache.release(oneSmaller);
+  // A request two sizes smaller (128 KiB) doesn't, so a large block can't squat on a small workload.
+  void* twoSmaller = cache.allocate(100 * 1024);
+  EXPECT_NE(twoSmaller, first);
+  EXPECT_EQ(cache.cachedBlocks(), 1u);
+  cache.release(twoSmaller);
 }
 
 TEST(LargeBufferCache, ReallocWithinCapacityKeepsTheBlock) {
@@ -242,45 +252,69 @@ TEST(LargeBufferCache, CacheSizeIsBounded) {
   EXPECT_EQ(cache.cachedBlocks(), 2u);
 }
 
-TEST(LargeBufferCache, LargerFreedBlockEvictsSmallerCachedOnes) {
+TEST(LargeBufferCache, OldestCachedBlocksAreEvictedFirst) {
   LargeBufferCache cache(256 * 1024);
+  void* old128 = cache.allocate(128 * 1024);
   void* a = cache.allocate(64 * 1024);
   void* b = cache.allocate(64 * 1024);
-  void* c = cache.allocate(128 * 1024);
-  void* big = cache.allocate(128 * 1024);
+  void* incoming = cache.allocate(128 * 1024);
+  cache.release(old128);                                          // oldest
   cache.release(a);
   cache.release(b);
-  cache.release(c);
   EXPECT_EQ(cache.cachedBytes(), 256u * 1024);                    // full
-  cache.release(big);                                             // both 64 KiB blocks make room
-  EXPECT_EQ(cache.cachedBlocks(), 2u);
+  cache.release(incoming);                                        // evicts old128 alone, despite its size
+  EXPECT_EQ(cache.cachedBlocks(), 3u);
   EXPECT_EQ(cache.cachedBytes(), 256u * 1024);
-  void* first = cache.allocate(100 * 1024);                       // the two 128 KiB blocks are what's left
-  void* second = cache.allocate(100 * 1024);
-  EXPECT_TRUE((first == c && second == big) || (first == big && second == c));
+  void* x = cache.allocate(64 * 1024);                            // both 64 KiB blocks are still cached
+  void* y = cache.allocate(64 * 1024);
+  void* z = cache.allocate(128 * 1024);
+  EXPECT_EQ(x, a);
+  EXPECT_EQ(y, b);
+  EXPECT_EQ(z, incoming);
   EXPECT_EQ(cache.cachedBlocks(), 0u);
-  cache.release(first);
-  cache.release(second);
+  cache.release(x);
+  cache.release(y);
+  cache.release(z);
 }
 
-TEST(LargeBufferCache, FreedBlockDoesNotEvictEqualOrLargerOnes) {
+TEST(LargeBufferCache, BlockOverHalfTheLimitIsFreedWithoutEvicting) {
   LargeBufferCache cache(256 * 1024);
-  void* a = cache.allocate(128 * 1024);
-  void* b = cache.allocate(128 * 1024);
-  void* c = cache.allocate(128 * 1024);
-  void* d = cache.allocate(200 * 1024);                           // capacity 256 KiB: the whole limit
-  cache.release(a);
-  cache.release(b);
-  cache.release(c);                                               // no smaller blocks to evict: freed
-  EXPECT_EQ(cache.cachedBlocks(), 2u);
-  EXPECT_EQ(cache.cachedBytes(), 256u * 1024);
-  cache.release(d);                                               // evicts both 128 KiB blocks
+  void* kept = cache.allocate(64 * 1024);
+  void* tooBig = cache.allocate(200 * 1024);                      // capacity 256 KiB: over half the limit
+  cache.release(kept);
+  cache.release(tooBig);
   EXPECT_EQ(cache.cachedBlocks(), 1u);
-  EXPECT_EQ(cache.cachedBytes(), 256u * 1024);
-  void* tooBig = cache.allocate(300 * 1024);                      // capacity 512 KiB: over the limit
-  cache.release(tooBig);                                          // freed; the cache is untouched
-  EXPECT_EQ(cache.cachedBlocks(), 1u);
-  EXPECT_EQ(cache.cachedBytes(), 256u * 1024);
+  void* again = cache.allocate(64 * 1024);
+  EXPECT_EQ(again, kept);
+  cache.release(again);
+}
+
+//  A steady workload that fits in the cache must stop allocating new blocks within a cycle,
+//  whatever one-off block came and went before it.
+static size_t freshBytesAfterOneOff(LargeBufferCache& cache, size_t workingBlocks, size_t blockSize,
+                                       size_t oneOffSize) {
+  const auto cycle = [&] {
+    std::vector<void*> blocks;
+    for (size_t i = 0; i != workingBlocks; ++i) blocks.push_back(cache.allocate(blockSize));
+    for (auto* block : blocks) cache.release(block);
+  };
+  cycle();
+  cycle();
+  cache.release(cache.allocate(oneOffSize));
+  cycle();                                                        // may still allocate: it recovers here
+  const size_t fresh = cache.freshBytes();
+  for (int i = 0; i != 3; ++i) cycle();
+  return cache.freshBytes() - fresh;
+}
+
+TEST(LargeBufferCache, OneOffLargeBlockDoesNotDisplaceTheWorkingSet) {
+  LargeBufferCache cache(1024 * 1024);
+  EXPECT_EQ(freshBytesAfterOneOff(cache, 6, 100 * 1024, 400 * 1024), 0u);   // 768 KiB + 512 KiB
+}
+
+TEST(LargeBufferCache, OneOffSmallBlockDoesNotDisplaceTheWorkingSet) {
+  LargeBufferCache cache(1024 * 1024);
+  EXPECT_EQ(freshBytesAfterOneOff(cache, 2, 400 * 1024, 100 * 1024), 0u);   // 1 MiB + 128 KiB
 }
 
 TEST(LargeBufferCache, CallocAndStrdup) {
@@ -355,12 +389,34 @@ TEST(LargeBufferCache, StrayCachedBlockDoesNotEvictTheWorkingSet) {
     for (const auto& result : pipeline.exec()) ASSERT_TRUE(result.at(0).ok());
   };
   for (int i = 0; i != 5; ++i) batch();
-  const size_t fresh = cache.freshBlocks();
+  const size_t fresh = cache.freshBytes();
   const long faults = minorFaults();
   constexpr int batches = 50;
   for (int i = 0; i != batches; ++i) batch();
-  EXPECT_EQ(cache.freshBlocks() - fresh, 0u) << "steady-state batches allocated new large blocks";
+  EXPECT_EQ(cache.freshBytes() - fresh, 0u) << "steady-state batches allocated new large blocks";
   const long perAdd = (minorFaults() - faults) / (batches * 4);
   EXPECT_LT(perAdd, 32) << "pipelined adds fault in " << perAdd << " pages each";
+  adapter.del("pipelined");
+}
+
+//  A batch of eight 1 MiB pipelined adds needs more than the cache holds: hiredis's output buffer
+//  alone grows to a 16 MiB block, over half the limit. Only that block should be re-allocated on
+//  each batch; caching it instead would evict everything else and cost twice as much.
+TEST(LargeBufferCache, OverLimitBatchesReallocateOnlyTheLargestBuffer) {
+  RA adapter(testBase(), testOptions());
+  ASSERT_TRUE(adapter.connected());
+  auto& cache = redis_adapter_detail::hiredisBufferCache();
+  const std::vector<uint8_t> payload(1 << 20, 0x5a);
+  auto pipeline = adapter.pipeline();
+  const auto batch = [&] {
+    for (int i = 0; i != 8; ++i) pipeline.addSingleListView("pipelined", payload, {.trim=16});
+    for (const auto& result : pipeline.exec()) ASSERT_TRUE(result.at(0).ok());
+  };
+  for (int i = 0; i != 5; ++i) batch();
+  const size_t fresh = cache.freshBytes();
+  constexpr int batches = 20;
+  for (int i = 0; i != batches; ++i) batch();
+  const size_t perBatch = (cache.freshBytes() - fresh) / batches;
+  EXPECT_LE(perBatch, size_t(16) << 20) << "each batch allocated " << (perBatch >> 10) << " KiB";
   adapter.del("pipelined");
 }

@@ -204,6 +204,19 @@ adapter installs a hiredis allocator (`RedisLargeBufferCache.hpp`) that keeps
 up to 16 MiB of large blocks for reuse, so steady-state large adds fault in
 almost no new pages. Don't combine it with other custom hiredis allocators.
 
+- Blocks come in power-of-two sizes. A cached block is reused for a request of
+  its own size or one size smaller.
+- When the cache is full, the blocks freed longest ago are evicted first. A
+  steady workload keeps its blocks; a one-off block is evicted at the next
+  pressure.
+- Blocks larger than 8 MiB (half the limit) are never cached.
+- A workload that needs more than that still allocates part of its buffers on
+  every write. Pipelined batches of up to six 1 MiB adds reuse every buffer;
+  from seven on, hiredis's output buffer needs a 16 MiB block and is
+  re-allocated on every batch.
+- The allocator is installed by the first `RedisConnection`, once per process.
+  If the cache can't be created, hiredis keeps its own allocator.
+
 The generic typed path stores its binary-safe payload under the `_` stream
 field. Producer and consumer must agree on type and shape; the core protocol
 does not embed a schema.
