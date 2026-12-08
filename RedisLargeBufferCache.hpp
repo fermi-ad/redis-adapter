@@ -9,10 +9,25 @@
 //  1 MB add faulted in about 4 MB per call. On 32-bit glibc the threshold can't be raised past
 //  512 KB, so allocator tuning can't fix it there. Keeping a few large blocks for reuse can.
 //
+//  Blocks come in power-of-two sizes. Which blocks are kept:
+//  - A cached block is reused for a request of its own size or one size smaller, never for a
+//    smaller one still, so a large block can't stand in for a much smaller one and squat.
+//  - When a freed block would push the cache past its limit, the blocks that were freed longest
+//    ago are evicted to make room. A steady workload frees its blocks on every cycle, so they
+//    stay; a one-off block soon becomes the oldest and goes.
+//  - A block larger than half the limit is never cached: keeping it would evict most of the
+//    others, and re-allocating it costs less than re-allocating all of them.
+//  Without these, one stray block could keep part of a steady workload out of the cache, so that
+//  part would be mapped and zero-filled again on every write.
+//
 //  The cache is installed as hiredis's allocator (hiredisSetAllocators). It keeps no header in
 //  front of blocks, so pointers hiredis allocated before installation are still freed correctly:
 //  small requests go straight to malloc, and only blocks the cache itself handed out are tracked.
 //  Don't combine it with other custom hiredis allocators.
+//
+//  Every entry point is noexcept, because hiredis calls them from C. If the cache's own
+//  bookkeeping can't allocate, allocation requests return nullptr (hiredis treats that as OOM)
+//  and the cache stays consistent; a block that can't be cached on release is freed instead.
 //
 
 #pragma once
@@ -20,6 +35,7 @@
 #include <hiredis/alloc.h>
 #include <malloc.h>
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -27,6 +43,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
 namespace redis_adapter_detail {
@@ -42,33 +59,39 @@ public:
 
   ~LargeBufferCache()
   {
-    for (auto& item : _cached) std::free(item.second);
+    for (auto& item : _cached) std::free(item.second.block);
   }
 
   LargeBufferCache(const LargeBufferCache&) = delete;
   LargeBufferCache& operator=(const LargeBufferCache&) = delete;
 
-  void* allocate(size_t size)
+  void* allocate(size_t size) noexcept
   {
     if (size < MIN_LARGE) return std::malloc(size);
+    const size_t capacity = capacityFor(size);
+    if (capacity == 0) return nullptr;
     std::lock_guard<std::mutex> lk(_mtx);
-    auto it = _cached.lower_bound(size);                //  smallest cached block that fits
-    if (it != _cached.end())
+    auto it = _cached.lower_bound(capacity);            //  smallest that fits, oldest first
+    if (it != _cached.end() && it->first / 2 <= capacity)
     {
-      void* block = it->second;
-      _cached_bytes -= it->first;
-      _live.emplace(block, it->first);
+      void* block = it->second.block;
+      const size_t blockCapacity = it->first;
+      if ( ! track(block, blockCapacity)) return nullptr;   //  the block stays cached
+      _cached_bytes -= blockCapacity;
       _cached.erase(it);
       return block;
     }
-    const size_t capacity = capacityFor(size);
-    if (capacity == 0) return nullptr;
     void* block = std::malloc(capacity);
-    if (block) _live.emplace(block, capacity);
+    if (block && ! track(block, capacity))
+    {
+      std::free(block);
+      return nullptr;
+    }
+    if (block) _fresh_bytes += capacity;
     return block;
   }
 
-  void* allocateZeroed(size_t count, size_t size)
+  void* allocateZeroed(size_t count, size_t size) noexcept
   {
     if (size && count > std::numeric_limits<size_t>::max() / size) return nullptr;
     void* block = allocate(count * size);
@@ -76,7 +99,7 @@ public:
     return block;
   }
 
-  void* reallocate(void* ptr, size_t size)
+  void* reallocate(void* ptr, size_t size) noexcept
   {
     if ( ! ptr) return allocate(size);
     size_t capacity = 0;
@@ -104,7 +127,7 @@ public:
     return block;
   }
 
-  void release(void* ptr)
+  void release(void* ptr) noexcept
   {
     if ( ! ptr) return;
     if (mayBeTracked(ptr))
@@ -115,18 +138,13 @@ public:
       {
         const size_t capacity = it->second;
         _live.erase(it);
-        if (_cached_bytes + capacity <= _max_cached)
-        {
-          _cached.emplace(capacity, ptr);
-          _cached_bytes += capacity;
-          return;
-        }
+        if (makeRoom(capacity) && cache(ptr, capacity)) return;
       }
     }
     std::free(ptr);
   }
 
-  char* duplicate(const char* str)
+  char* duplicate(const char* str) noexcept
   {
     const size_t size = std::strlen(str) + 1;
     char* copy = static_cast<char*>(allocate(size));
@@ -138,6 +156,8 @@ public:
   size_t cachedBytes() const { std::lock_guard<std::mutex> lk(_mtx); return _cached_bytes; }
   size_t cachedBlocks() const { std::lock_guard<std::mutex> lk(_mtx); return _cached.size(); }
   size_t liveBlocks() const { std::lock_guard<std::mutex> lk(_mtx); return _live.size(); }
+  //  bytes of large blocks obtained from malloc because no cached block fit
+  size_t freshBytes() const { std::lock_guard<std::mutex> lk(_mtx); return _fresh_bytes; }
 
   //  capacity handed out for a request: the next power of two, at least MIN_LARGE (0 on overflow)
   static size_t capacityFor(size_t size)
@@ -152,38 +172,106 @@ public:
   }
 
 private:
+  //  Bookkeeping that can fail with bad_alloc. Both are called with _mtx held and report failure
+  //  instead of throwing; on failure the container is unchanged.
+  bool track(void* block, size_t capacity) noexcept
+  {
+    try { _live.emplace(block, capacity); return true; }
+    catch (...) { return false; }
+  }
+
+  //  Frees the cached blocks that were freed longest ago until a block of capacity fits under
+  //  the limit. Returns false, freeing nothing, if the block is larger than half the limit.
+  //  Called with _mtx held. The cache holds at most _max_cached / MIN_LARGE blocks (256 by
+  //  default), so a linear search for the oldest is cheap.
+  bool makeRoom(size_t capacity) noexcept
+  {
+    if (capacity > _max_cached / 2) return false;
+    while (_cached_bytes + capacity > _max_cached)
+    {
+      auto oldest = _cached.begin();
+      for (auto it = _cached.begin(); it != _cached.end(); ++it)
+        if (it->second.age < oldest->second.age) oldest = it;
+      _cached_bytes -= oldest->first;
+      std::free(oldest->second.block);
+      _cached.erase(oldest);
+    }
+    return true;
+  }
+
+  bool cache(void* block, size_t capacity) noexcept
+  {
+    try { _cached.emplace(capacity, Cached{block, ++_releases}); }
+    catch (...) { return false; }
+    _cached_bytes += capacity;
+    return true;
+  }
+
   //  Every tracked block has a usable size of at least MIN_LARGE, so small frees skip the lock.
   static bool mayBeTracked(void* ptr) { return malloc_usable_size(ptr) >= MIN_LARGE; }
 
   mutable std::mutex _mtx;
   std::unordered_map<void*, size_t> _live;              //  blocks handed out -> capacity
-  std::multimap<size_t, void*> _cached;                 //  free blocks by capacity
+  struct Cached
+  {
+    void* block;
+    uint64_t age;                                       //  when it was cached; smaller is older
+  };
+  std::multimap<size_t, Cached> _cached;                //  free blocks by capacity, then oldest first
+  uint64_t _releases = 0;
   size_t _cached_bytes = 0;
+  size_t _fresh_bytes = 0;
   const size_t _max_cached;
 };
 
-//  The process-wide cache hiredis uses. Never destroyed, so hiredis can still free through it
-//  while other static objects are being torn down at exit.
-inline LargeBufferCache& hiredisBufferCache()
+//  The process-wide cache hiredis uses, or nullptr until installHiredisBufferCache() has created
+//  it. Never destroyed, so hiredis can still free through it while other static objects are being
+//  torn down at exit.
+inline std::atomic<LargeBufferCache*>& hiredisBufferCacheSlot() noexcept
 {
-  static LargeBufferCache* cache = new LargeBufferCache();
-  return *cache;
+  static std::atomic<LargeBufferCache*> cache{nullptr};
+  return cache;
 }
 
-//  Make hiredis allocate through hiredisBufferCache(). Safe to call more than once.
-inline void installHiredisBufferCache()
+//  The installed cache. Only valid after installHiredisBufferCache() has returned true; hiredis's
+//  callbacks can rely on it because they are registered only after the cache exists.
+inline LargeBufferCache& hiredisBufferCache() noexcept
 {
-  static std::once_flag once;
-  std::call_once(once, []
+  return *hiredisBufferCacheSlot().load(std::memory_order_acquire);
+}
+
+//  Make hiredis allocate through hiredisBufferCache(). Returns whether it does. Safe to call more
+//  than once, and from several threads. The first call replaces hiredis's process-wide allocator
+//  table, so make it before any other code in the process uses hiredis; RedisConnection's
+//  constructor makes it before its first connection.
+//
+//  The decision is made once per process, by the first call. The cache is created before
+//  hiredis's allocators are replaced, so none of the callbacks can fail on its creation. If it
+//  can't be created, hiredis keeps its current allocator for the life of the process: by then a
+//  connection may already be using that allocator, and hiredis reads its callback table without
+//  any lock, so replacing it later would be a race.
+inline bool installHiredisBufferCache() noexcept
+{
+  static std::mutex mtx;
+  static int decision = 0;                              //  0 undecided, 1 installed, -1 not
+  std::lock_guard<std::mutex> lk(mtx);
+  if (decision) return decision > 0;
+  LargeBufferCache* cache = new (std::nothrow) LargeBufferCache();
+  if ( ! cache)
   {
-    hiredisAllocFuncs funcs{};
-    funcs.mallocFn = [](size_t size) { return hiredisBufferCache().allocate(size); };
-    funcs.callocFn = [](size_t count, size_t size) { return hiredisBufferCache().allocateZeroed(count, size); };
-    funcs.reallocFn = [](void* ptr, size_t size) { return hiredisBufferCache().reallocate(ptr, size); };
-    funcs.strdupFn = [](const char* str) { return hiredisBufferCache().duplicate(str); };
-    funcs.freeFn = [](void* ptr) { hiredisBufferCache().release(ptr); };
-    hiredisSetAllocators(&funcs);
-  });
+    decision = -1;
+    return false;
+  }
+  hiredisBufferCacheSlot().store(cache, std::memory_order_release);
+  hiredisAllocFuncs funcs{};
+  funcs.mallocFn = [](size_t size) { return hiredisBufferCache().allocate(size); };
+  funcs.callocFn = [](size_t count, size_t size) { return hiredisBufferCache().allocateZeroed(count, size); };
+  funcs.reallocFn = [](void* ptr, size_t size) { return hiredisBufferCache().reallocate(ptr, size); };
+  funcs.strdupFn = [](const char* str) { return hiredisBufferCache().duplicate(str); };
+  funcs.freeFn = [](void* ptr) { hiredisBufferCache().release(ptr); };
+  hiredisSetAllocators(&funcs);
+  decision = 1;
+  return true;
 }
 
 } // namespace redis_adapter_detail
