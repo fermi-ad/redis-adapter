@@ -12,6 +12,10 @@
 
 - [Building from source](building.md): supported toolchain, dependencies, tests,
   benchmarks, and parent-project CMake integration.
+- [Stream reader benchmark](stream-reader-benchmark.md): blocking against
+  keyspace-notification readers.
+- [Large-write results](large-write-results.md): page faults, Red Pitaya
+  throughput and buffer-cache policy measurements for large stream writes.
 - [Contributing](../CONTRIBUTING.md): public contribution workflow.
 - [Security policy](../SECURITY.md): supported versions and private reporting.
 
