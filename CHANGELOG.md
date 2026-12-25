@@ -5,6 +5,12 @@ versions are independent of the RedisAdapter wire-protocol version.
 
 ## [Unreleased]
 
+### Fixed
+
+- `RedisCache::copyReadBuffer()` could race when two readers first used a cold
+  cache: both filled the shared buffers under the shared lock. The first fill now
+  runs under the exclusive lock, and the copy still runs under the shared lock.
+
 ### Added
 
 - `RedisAdapter::pipeline()` queues stream writes to any keys and sends them in
