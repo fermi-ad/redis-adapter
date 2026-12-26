@@ -64,6 +64,21 @@ private:
 public:
     // Returns time that the last buffer was written
 
+    // Fills the cache from the stream if it has never been read. Readers may call
+    // this concurrently, so the fill runs under the exclusive lock; the shared
+    // lock is not enough because the fill writes lastWrite and the read buffer.
+    void ensureInitialized() {
+        {
+            std::shared_lock<std::shared_mutex> readLock(_state->swapMutex);
+            if (_state->lastWrite.ok()) { return; }
+        }
+        std::lock_guard<std::shared_mutex> writeLock(_state->swapMutex);
+        if (!_state->lastWrite.ok())
+        {
+            _state->lastWrite = _ra->getSingleList(_subkey, _state->buffers.at(_state->readIndex));
+        }
+    }
+
     //^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     //  copyReadBuffer : Copies the data in the cache to destBuffer
     //
@@ -71,14 +86,10 @@ public:
     //    return     : time of the last data written to the redis stream, or 0 if there is data at that key
     //
     RA_Time copyReadBuffer(std::vector<Type>& destBuffer) {
+        ensureInitialized();
+
         // Take a shared lock, so other readers can still read, but the writer cannot swap the buffers
         std::shared_lock<std::shared_mutex> swapLock(_state->swapMutex);
-
-        // If the cache has no data read in whatever's there to initilize the cache.
-        if (!_state->lastWrite.ok())
-        {
-            _state->lastWrite = _ra->getSingleList(_subkey, _state->buffers.at(_state->readIndex));
-        }
 
         std::vector<Type>& sourceBuffer = _state->buffers.at(_state->readIndex);
         // Copy internel buffer to user
@@ -102,14 +113,10 @@ public:
     }
     RA_Time copyReadBuffer(std::span<Type> destBuffer, int firstIndexToCopy = 0 , int* pElementsCopied = nullptr)
     {
+        ensureInitialized();
+
         // Take a shared lock, so other readers can still read, but the writer cannot swap the buffers
         std::shared_lock<std::shared_mutex> swapLock(_state->swapMutex);
-
-        // If the cache has no data read in whatever's there to initilize the cache.
-        if (!_state->lastWrite.ok())
-        {
-            _state->lastWrite = _ra->getSingleList(_subkey, _state->buffers.at(_state->readIndex));
-        }
 
         std::vector<Type>& sourceBuffer = _state->buffers.at(_state->readIndex);
 

@@ -1,8 +1,10 @@
 #include "RedisCache.hpp"
 #include <gtest/gtest.h>
+#include <atomic>
 #include <condition_variable>
 #include <cstdlib>
 #include <mutex>
+#include <thread>
 #include <unistd.h>
 
 using namespace std::chrono_literals;
@@ -200,4 +202,29 @@ TEST_F(LatestCache, CacheCanReleaseTheLastAdapterOwner) {
   cache.reset();
   EXPECT_TRUE(owner.expired());
   EXPECT_FALSE(observer);
+}
+
+// Two or more readers can find a cold cache at once. The first fill must run once,
+// under the exclusive lock, and every reader must see the stream's data.
+TEST_F(LatestCache, ColdCacheReadersAgreeWhenTheyRaceToInitialize) {
+  const std::string coldKey = "{" + base + "}:cold";
+  const auto seed = fields({7, 8, 9});
+  control->xadd(coldKey, "5-0", seed.begin(), seed.end());
+  RedisCache<int32_t> cold(adapter, "cold");
+
+  constexpr int readers = 8;
+  std::vector<std::vector<int32_t>> results(readers);
+  std::atomic<bool> go{false};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < readers; ++i) {
+    threads.emplace_back([&, i] {
+      while (!go.load()) std::this_thread::yield();
+      cold.copyReadBuffer(results[i]);
+    });
+  }
+  go.store(true);
+  for (auto& t : threads) t.join();
+  for (int i = 0; i < readers; ++i)
+    EXPECT_EQ(results[i], std::vector<int32_t>({7, 8, 9})) << "reader " << i;
+  control->del(coldKey);
 }
