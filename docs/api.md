@@ -217,6 +217,8 @@ almost no new pages. Don't combine it with other custom hiredis allocators.
 - The allocator is installed by the first `RedisConnection`, once per process.
   If the cache can't be created, hiredis keeps its own allocator.
 
+Measurements are in [Large-write results](large-write-results.md).
+
 The generic typed path stores its binary-safe payload under the `_` stream
 field. Producer and consumer must agree on type and shape; the core protocol
 does not embed a schema.
