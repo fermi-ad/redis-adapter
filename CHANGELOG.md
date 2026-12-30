@@ -22,6 +22,8 @@ versions are independent of the RedisAdapter wire-protocol version.
   cached block serves requests at most one size smaller; blocks over half the
   limit aren't cached. A one-off block can no longer keep part of a steady
   workload out of the cache.
+  `RA_Options::cxn.bufferCacheMin` sets the smallest block it keeps, or turns it
+  off with zero. The first connection in a process sets it.
 - Read-side status, observed/delivered cursors and captured-epoch callbacks.
 - Opt-in per-subscription continuity inspection with a bounded, persistent scheduler.
 - `RA_REJECTED` and structured stream write/trim results with error text and a

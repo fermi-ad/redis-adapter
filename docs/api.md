@@ -38,6 +38,7 @@ Redis before upgrading.
 | `cxn.timeout` | `uint32_t` | `500` | Command socket timeout and logical reader interval in milliseconds. |
 | `cxn.connectTimeout` | `uint32_t` | `500` | Independent connection timeout; zero disables it. |
 | `cxn.size` | `uint16_t` | `5` | redis-plus-plus connection-pool size. |
+| `cxn.bufferCacheMin` | `size_t` | `65536` | Smallest hiredis buffer, in bytes, kept for [reuse](#large-buffer-reuse); zero turns the cache off. Set for the whole process by its first connection. |
 | `dogname` | `std::string` | empty | If set, maintain a one-second field-TTL watchdog for this name. |
 | `dogkey` | `std::string` | `watchdog` | Sub key of the watchdog hash, `{baseKey}:<dogkey>`. |
 | `workers` | `uint16_t` | `1` | Worker threads used to dispatch reader callbacks. |
@@ -204,7 +205,16 @@ adapter installs a hiredis allocator (`RedisLargeBufferCache.hpp`) that keeps
 up to 16 MiB of large blocks for reuse, so steady-state large adds fault in
 almost no new pages. Don't combine it with other custom hiredis allocators.
 
-- Blocks come in power-of-two sizes. A cached block is reused for a request of
+- Only blocks of `cxn.bufferCacheMin` bytes or more are cached, 64 KiB by
+  default. Smaller ones go to `malloc`.
+  On a 32-bit Red Pitaya, 512 KiB made pipelined batches of about 256 KB up to
+  12% faster without slowing down writes of 500 KB and 1 MB.
+- `cxn.bufferCacheMin = 0` turns the cache off. Other values below 64 KiB are
+  raised to 64 KiB.
+- Every connection in a process shares the cache, so the first `RedisConnection`
+  sets the minimum. A later connection that asks for a different one logs a
+  warning and uses the first one's.
+- Block sizes double from the minimum. A cached block is reused for a request of
   its own size or one size smaller.
 - When the cache is full, the blocks freed longest ago are evicted first. A
   steady workload keeps its blocks; a one-off block is evicted at the next
