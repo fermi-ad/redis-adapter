@@ -84,6 +84,51 @@ TEST(HiredisBufferCacheInstall, FailedCacheCreationKeepsHiredisAllocatorForGood)
   EXPECT_EXIT(failedInstallChild(), ::testing::ExitedWithCode(0), "");
 }
 
+//  Each runs in a forked child too, because the first connection decides for the whole process.
+//  The connections fail at once, which doesn't matter: the cache is set up before connecting.
+static RedisConnection::Options offlineOptions(size_t bufferCacheMin)
+{
+  RedisConnection::Options options;
+  options.path = "/nonexistent/redis.sock";
+  options.bufferCacheMin = bufferCacheMin;
+  return options;
+}
+
+[[noreturn]] static void cacheOffChild()
+{
+  const hiredisAllocFuncs before = hiredisAllocFns;
+  RedisConnection off(offlineOptions(0));
+  RedisConnection later(offlineOptions(LargeBufferCache::MIN_LARGE));  // too late to turn it on
+  const bool ok = ! redis_adapter_detail::hiredisBufferCacheSlot().load() &&
+      hiredisAllocFns.mallocFn == before.mallocFn && hiredisAllocFns.reallocFn == before.reallocFn &&
+      hiredisAllocFns.freeFn == before.freeFn;
+  std::_Exit(ok ? 0 : 1);
+}
+
+[[noreturn]] static void customMinimumChild()
+{
+  RedisConnection first(offlineOptions(2 * LargeBufferCache::MIN_LARGE));
+  RedisConnection later(offlineOptions(LargeBufferCache::MIN_LARGE));  // ignored
+  auto& cache = redis_adapter_detail::hiredisBufferCache();
+  void* below = hi_malloc(2 * LargeBufferCache::MIN_LARGE - 1);
+  const size_t liveBelow = cache.liveBlocks();
+  void* at = hi_malloc(2 * LargeBufferCache::MIN_LARGE);
+  const bool ok = cache.minLarge() == 2 * LargeBufferCache::MIN_LARGE && liveBelow == 0 && cache.liveBlocks() == 1;
+  hi_free(below);
+  hi_free(at);
+  std::_Exit(ok ? 0 : 1);
+}
+
+TEST(HiredisBufferCacheInstall, ZeroMinimumLeavesHiredisAllocatorAlone) {
+  if (redis_adapter_detail::hiredisBufferCacheSlot().load()) GTEST_SKIP() << "cache already installed";
+  EXPECT_EXIT(cacheOffChild(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(HiredisBufferCacheInstall, FirstConnectionSetsTheMinimum) {
+  if (redis_adapter_detail::hiredisBufferCacheSlot().load()) GTEST_SKIP() << "cache already installed";
+  EXPECT_EXIT(customMinimumChild(), ::testing::ExitedWithCode(0), "");
+}
+
 TEST(HiredisBufferCacheInstall, InstallIsIdempotent) {
   ASSERT_TRUE(redis_adapter_detail::installHiredisBufferCache());
   auto* cache = &redis_adapter_detail::hiredisBufferCache();
@@ -189,6 +234,19 @@ TEST(LargeBufferCache, SmallRequestsBypassTheCache) {
   EXPECT_EQ(cache.cachedBlocks(), 0u);
 }
 
+TEST(LargeBufferCache, MinimumIsConfigurable) {
+  LargeBufferCache cache(16u << 20, 100 * 1024);
+  void* below = cache.allocate(100 * 1024 - 1);
+  EXPECT_EQ(cache.liveBlocks(), 0u);
+  void* at = cache.allocate(100 * 1024);
+  EXPECT_EQ(cache.liveBlocks(), 1u);
+  EXPECT_EQ(cache.capacityFor(150 * 1024), 200u * 1024);          // doubles from the minimum
+  cache.release(below);
+  cache.release(at);
+  EXPECT_EQ(cache.cachedBytes(), 100u * 1024);
+  EXPECT_EQ(LargeBufferCache(16u << 20, 1).minLarge(), LargeBufferCache::LOWEST_MIN_LARGE);
+}
+
 TEST(LargeBufferCache, FreedBlocksAreReused) {
   LargeBufferCache cache;
   void* first = cache.allocate(300 * 1024);
@@ -196,7 +254,7 @@ TEST(LargeBufferCache, FreedBlocksAreReused) {
   EXPECT_EQ(cache.liveBlocks(), 1u);
   cache.release(first);
   EXPECT_EQ(cache.cachedBlocks(), 1u);
-  EXPECT_EQ(cache.cachedBytes(), LargeBufferCache::capacityFor(300 * 1024));
+  EXPECT_EQ(cache.cachedBytes(), cache.capacityFor(300 * 1024));
   // A request of the same size class (512 KiB) gets the cached block back instead of a new one.
   void* second = cache.allocate(400 * 1024);
   EXPECT_EQ(second, first);

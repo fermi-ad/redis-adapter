@@ -60,6 +60,10 @@ public:
   //    timeout  : connection and blocking read timeout
   //    port     : port server is listening on
   //    size     : connection pool size
+  //    bufferCacheMin : smallest hiredis buffer, in bytes, to keep for reuse (see
+  //                     RedisLargeBufferCache.hpp); 0 turns the cache off, and other values are
+  //                     raised to at least 64 KiB. The cache is shared by the whole process, so
+  //                     the first RedisConnection decides and later values are ignored.
   //
   struct Options
   {
@@ -71,6 +75,7 @@ public:
     uint16_t port = 6379;
     uint16_t size = 5;
     uint32_t connectTimeout = 500;  // milliseconds; zero explicitly disables it
+    size_t bufferCacheMin = redis_adapter_detail::LargeBufferCache::MIN_LARGE;
   };
 
   //^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -83,7 +88,12 @@ public:
   {
     //  Before connecting, so hiredis reuses its large write buffers (see RedisLargeBufferCache.hpp).
     //  If the cache can't be created, hiredis keeps its default allocator for the life of the process.
-    redis_adapter_detail::installHiredisBufferCache();
+    using Cache = redis_adapter_detail::LargeBufferCache;
+    const bool installed = redis_adapter_detail::installHiredisBufferCache(opts.bufferCacheMin);
+    const size_t inUse = installed ? redis_adapter_detail::hiredisBufferCache().minLarge() : 0;
+    const size_t wanted = opts.bufferCacheMin ? std::max(opts.bufferCacheMin, Cache::LOWEST_MIN_LARGE) : 0;
+    if (inUse != wanted)
+      syslog(LOG_WARNING, "RedisConnection bufferCacheMin %zu ignored, this process uses %zu", wanted, inUse);
     if ( ! connect(opts)) syslog(LOG_ERR, "RedisConnection failed to connect in constructor");
   }
 

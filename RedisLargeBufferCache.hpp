@@ -9,7 +9,10 @@
 //  1 MB add faulted in about 4 MB per call. On 32-bit glibc the threshold can't be raised past
 //  512 KB, so allocator tuning can't fix it there. Keeping a few large blocks for reuse can.
 //
-//  Blocks come in power-of-two sizes. Which blocks are kept:
+//  Smaller blocks are left to malloc. The minimum is a setting, RedisConnection::Options::bufferCacheMin,
+//  because the best value depends on the allocator and the workload.
+//
+//  Block sizes double from the minimum. Which blocks are kept:
 //  - A cached block is reused for a request of its own size or one size smaller, never for a
 //    smaller one still, so a large block can't stand in for a much smaller one and squat.
 //  - When a freed block would push the cache past its limit, the blocks that were freed longest
@@ -51,11 +54,15 @@ namespace redis_adapter_detail {
 class LargeBufferCache
 {
 public:
-  //  Requests below this go straight to malloc. Blocks handed out at or above it are tracked.
+  //  Default for minLarge below.
   static constexpr size_t MIN_LARGE = 64 * 1024;
+  //  Smaller values of minLarge are raised to this, which bounds how many blocks can be cached.
+  static constexpr size_t LOWEST_MIN_LARGE = 64 * 1024;
 
   //  maxCached : the most bytes of free blocks kept for reuse; anything beyond is freed
-  explicit LargeBufferCache(size_t maxCached = 16u << 20) : _max_cached(maxCached) {}
+  //  minLarge  : requests below this go straight to malloc; blocks at or above it are tracked
+  explicit LargeBufferCache(size_t maxCached = 16u << 20, size_t minLarge = MIN_LARGE)
+    : _max_cached(maxCached), _min_large(std::max(minLarge, LOWEST_MIN_LARGE)) {}
 
   ~LargeBufferCache()
   {
@@ -67,7 +74,7 @@ public:
 
   void* allocate(size_t size) noexcept
   {
-    if (size < MIN_LARGE) return std::malloc(size);
+    if (size < _min_large) return std::malloc(size);
     const size_t capacity = capacityFor(size);
     if (capacity == 0) return nullptr;
     std::lock_guard<std::mutex> lk(_mtx);
@@ -119,7 +126,7 @@ public:
       return block;
     }
     //  ptr came from malloc (a small request, or allocated before the cache was installed)
-    if (size < MIN_LARGE) return std::realloc(ptr, size);
+    if (size < _min_large) return std::realloc(ptr, size);
     void* block = allocate(size);
     if ( ! block) return nullptr;
     std::memcpy(block, ptr, std::min(malloc_usable_size(ptr), size));
@@ -159,10 +166,12 @@ public:
   //  bytes of large blocks obtained from malloc because no cached block fit
   size_t freshBytes() const { std::lock_guard<std::mutex> lk(_mtx); return _fresh_bytes; }
 
-  //  capacity handed out for a request: the next power of two, at least MIN_LARGE (0 on overflow)
-  static size_t capacityFor(size_t size)
+  size_t minLarge() const noexcept { return _min_large; }
+
+  //  capacity handed out for a request: minLarge doubled until it fits (0 on overflow)
+  size_t capacityFor(size_t size) const noexcept
   {
-    size_t capacity = MIN_LARGE;
+    size_t capacity = _min_large;
     while (capacity < size)
     {
       if (capacity > std::numeric_limits<size_t>::max() / 2) return 0;
@@ -182,7 +191,7 @@ private:
 
   //  Frees the cached blocks that were freed longest ago until a block of capacity fits under
   //  the limit. Returns false, freeing nothing, if the block is larger than half the limit.
-  //  Called with _mtx held. The cache holds at most _max_cached / MIN_LARGE blocks (256 by
+  //  Called with _mtx held. The cache holds at most _max_cached / _min_large blocks (256 by
   //  default), so a linear search for the oldest is cheap.
   bool makeRoom(size_t capacity) noexcept
   {
@@ -207,8 +216,8 @@ private:
     return true;
   }
 
-  //  Every tracked block has a usable size of at least MIN_LARGE, so small frees skip the lock.
-  static bool mayBeTracked(void* ptr) { return malloc_usable_size(ptr) >= MIN_LARGE; }
+  //  Every tracked block has a usable size of at least _min_large, so small frees skip the lock.
+  bool mayBeTracked(void* ptr) const noexcept { return malloc_usable_size(ptr) >= _min_large; }
 
   mutable std::mutex _mtx;
   std::unordered_map<void*, size_t> _live;              //  blocks handed out -> capacity
@@ -222,6 +231,7 @@ private:
   size_t _cached_bytes = 0;
   size_t _fresh_bytes = 0;
   const size_t _max_cached;
+  const size_t _min_large;
 };
 
 //  The process-wide cache hiredis uses, or nullptr until installHiredisBufferCache() has created
@@ -250,13 +260,15 @@ inline LargeBufferCache& hiredisBufferCache() noexcept
 //  can't be created, hiredis keeps its current allocator for the life of the process: by then a
 //  connection may already be using that allocator, and hiredis reads its callback table without
 //  any lock, so replacing it later would be a race.
-inline bool installHiredisBufferCache() noexcept
+//
+//    minLarge : see LargeBufferCache; 0 leaves hiredis's allocator alone, which is also final
+inline bool installHiredisBufferCache(size_t minLarge = LargeBufferCache::MIN_LARGE) noexcept
 {
   static std::mutex mtx;
   static int decision = 0;                              //  0 undecided, 1 installed, -1 not
   std::lock_guard<std::mutex> lk(mtx);
   if (decision) return decision > 0;
-  LargeBufferCache* cache = new (std::nothrow) LargeBufferCache();
+  LargeBufferCache* cache = minLarge ? new (std::nothrow) LargeBufferCache(16u << 20, minLarge) : nullptr;
   if ( ! cache)
   {
     decision = -1;
